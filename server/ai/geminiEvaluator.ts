@@ -7,9 +7,11 @@ function getGeminiClient(): GoogleGenAI {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
+  const baseUrl = process.env.GOOGLE_GEMINI_BASE_URL?.replace(/\/$/, '');
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      ...(baseUrl ? { baseUrl } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
       },
