@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nexus Evaluator — Smarter Evaluation. Clearer Progress.</title>
+    <meta
+      name="description"
+      content="Smarter Evaluation. Clearer Progress. Intelligent question-wise AI subjective answer evaluation and OMR sheet grading platform."
+    />
+    <meta property="og:title" content="Nexus Evaluator — Smarter Evaluation. Clearer Progress." />
+    <meta
+      property="og:description"
+      content="Upload your question paper and answer sheet. Get transparent, question-wise AI evaluation with detailed feedback and performance insights."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('nexus-theme') || 'light';
+          var isDark =
+            pref === 'dark' ||
+            (pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#F5FAF9] text-[#183238] dark:bg-[#071D22] dark:text-[#F0F7F6] antialiased selection:bg-[#B9E6DF] selection:text-[#075B66]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

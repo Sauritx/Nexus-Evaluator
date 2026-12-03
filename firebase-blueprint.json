@@ -1,0 +1,382 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII educator or student workspace preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["student", "teacher", "institution"]
+        },
+        "defaultBoard": {
+          "type": "string",
+          "enum": ["CBSE", "BSEB", "ICSE", "State Board", "Other"]
+        },
+        "defaultClass": {
+          "type": "string",
+          "enum": ["Class 9", "Class 10", "Class 11", "Class 12", "College"]
+        },
+        "themePreference": {
+          "type": "string",
+          "enum": ["light", "dark", "system"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "defaultBoard", "defaultClass", "themePreference", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Strictly isolated PII (email) accessible only by the owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Evaluation": {
+      "title": "Evaluation",
+      "description": "Completed subjective or OMR examination evaluation record.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["subjective", "omr"]
+        },
+        "examName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "board": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "className": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "durationMinutes": {
+          "type": "integer"
+        },
+        "maxMarks": {
+          "type": "number"
+        },
+        "obtainedMarks": {
+          "type": "number"
+        },
+        "percentage": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "needs_review", "failed"]
+        },
+        "sourcesUsed": {
+          "type": "array",
+          "description": "Grading evidence sources (max 10)."
+        },
+        "summaryFeedback": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "areasForImprovement": {
+          "type": "array",
+          "description": "Weak areas identified (max 15)."
+        },
+        "questionPaperMeta": {
+          "type": "object",
+          "description": "Uploaded question paper file metadata."
+        },
+        "answerSheetMeta": {
+          "type": "object",
+          "description": "Uploaded answer sheet file metadata."
+        },
+        "markingSchemeMeta": {
+          "type": "object",
+          "description": "Optional marking scheme file metadata."
+        },
+        "questions": {
+          "type": "array",
+          "description": "Question-wise grading results (max 150)."
+        },
+        "omrTemplateId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "flaggedCount": {
+          "type": "integer"
+        },
+        "correctCount": {
+          "type": "integer"
+        },
+        "partialCount": {
+          "type": "integer"
+        },
+        "incorrectCount": {
+          "type": "integer"
+        },
+        "skippedCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "type",
+        "examName",
+        "board",
+        "className",
+        "subject",
+        "maxMarks",
+        "obtainedMarks",
+        "percentage",
+        "status",
+        "sourcesUsed",
+        "summaryFeedback",
+        "areasForImprovement",
+        "questions",
+        "flaggedCount",
+        "correctCount",
+        "partialCount",
+        "incorrectCount",
+        "skippedCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EvaluationAuditLog": {
+      "title": "EvaluationAuditLog",
+      "description": "Audit trail entry for manual mark overrides.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "evaluationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "questionNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "previousMarks": {
+          "type": "number"
+        },
+        "newMarks": {
+          "type": "number"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "evaluationId", "questionNumber", "previousMarks", "newMarks", "reason", "createdAt"]
+    },
+    "OmrTemplate": {
+      "title": "OmrTemplate",
+      "description": "Generated custom OMR sheet layout and answer key.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "board": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "className": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "questionCount": {
+          "type": "integer"
+        },
+        "optionsPerQuestion": {
+          "type": "integer"
+        },
+        "marksPerCorrect": {
+          "type": "number"
+        },
+        "negativeMarking": {
+          "type": "number"
+        },
+        "answerKey": {
+          "type": "array",
+          "description": "Configured answer key options (max 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "sheetCode",
+        "title",
+        "board",
+        "className",
+        "subject",
+        "questionCount",
+        "optionsPerQuestion",
+        "marksPerCorrect",
+        "negativeMarking",
+        "answerKey",
+        "createdAt"
+      ]
+    },
+    "UsagePeriod": {
+      "title": "UsagePeriod",
+      "description": "Monthly evaluation quota usage counter for a user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "monthKey": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}$",
+          "maxLength": 7
+        },
+        "subjectiveUsed": {
+          "type": "integer"
+        },
+        "omrUsed": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "monthKey", "subjectiveUsed", "omrUsed", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User workspace preferences keyed by Firebase UID."
+    },
+    "/users/{userId}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII email record readable/writable only by owner."
+    },
+    "/evaluations/{evaluationId}": {
+      "schema": { "$ref": "#/entities/Evaluation" },
+      "description": "Subjective and OMR evaluation records owned by a user."
+    },
+    "/evaluations/{evaluationId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/EvaluationAuditLog" },
+      "description": "Immutable manual mark override audit trail."
+    },
+    "/omrTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/OmrTemplate" },
+      "description": "Custom printable OMR sheet templates and answer keys."
+    },
+    "/usagePeriods/{periodId}": {
+      "schema": { "$ref": "#/entities/UsagePeriod" },
+      "description": "Monthly quota counters per user (periodId = {userId}_{YYYY-MM})."
+    }
+  }
+}

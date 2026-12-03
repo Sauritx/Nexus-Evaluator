@@ -1,0 +1,6 @@
+{
+  "name": "Nexus Evaluator",
+  "description": "Smarter Evaluation. Clearer Progress. Intelligent question-wise AI subjective answer evaluation and OMR sheet grading platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

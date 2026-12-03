@@ -1,0 +1,278 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'role', 'defaultBoard', 'defaultClass',
+          'themePreference', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'role', 'defaultBoard', 'defaultClass',
+          'themePreference', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        isBoundedString(data.displayName, 1, 100) &&
+        data.role in ['student', 'teacher', 'institution'] &&
+        data.defaultBoard in ['CBSE', 'BSEB', 'ICSE', 'State Board', 'Other'] &&
+        data.defaultClass in ['Class 9', 'Class 10', 'Class 11', 'Class 12', 'College'] &&
+        data.themePreference in ['light', 'dark', 'system'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        isBoundedString(data.email, 3, 254) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFileMeta(meta) {
+      return meta is map &&
+        meta.keys().hasAll(['name', 'type', 'size', 'pageCount']) &&
+        meta.keys().hasOnly(['name', 'type', 'size', 'pageCount']) &&
+        isBoundedString(meta.name, 1, 200) &&
+        isBoundedString(meta.type, 1, 100) &&
+        meta.size is int && meta.size >= 0 && meta.size <= 524288000 &&
+        meta.pageCount is int && meta.pageCount >= 1 && meta.pageCount <= 50;
+    }
+
+    function isValidEvaluation(data, evalId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'type', 'examName', 'board', 'className', 'subject',
+          'maxMarks', 'obtainedMarks', 'percentage', 'status', 'sourcesUsed',
+          'summaryFeedback', 'areasForImprovement', 'questions',
+          'flaggedCount', 'correctCount', 'partialCount', 'incorrectCount',
+          'skippedCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'type', 'examName', 'board', 'className', 'subject',
+          'durationMinutes', 'maxMarks', 'obtainedMarks', 'percentage', 'status',
+          'sourcesUsed', 'summaryFeedback', 'areasForImprovement',
+          'questionPaperMeta', 'answerSheetMeta', 'markingSchemeMeta',
+          'questions', 'omrTemplateId', 'flaggedCount', 'correctCount',
+          'partialCount', 'incorrectCount', 'skippedCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == evalId &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.type in ['subjective', 'omr'] &&
+        isBoundedString(data.examName, 1, 160) &&
+        isBoundedString(data.board, 1, 64) &&
+        isBoundedString(data.className, 1, 32) &&
+        isBoundedString(data.subject, 1, 80) &&
+        (!('durationMinutes' in data) || (data.durationMinutes is int && data.durationMinutes >= 0 && data.durationMinutes <= 600)) &&
+        (data.maxMarks is number && data.maxMarks > 0 && data.maxMarks <= 1000) &&
+        (data.obtainedMarks is number && data.obtainedMarks >= 0 && data.obtainedMarks <= data.maxMarks) &&
+        (data.percentage is number && data.percentage >= 0 && data.percentage <= 100) &&
+        data.status in ['completed', 'needs_review', 'failed'] &&
+        data.sourcesUsed is list && data.sourcesUsed.size() <= 10 &&
+        (data.sourcesUsed.size() == 0 || data.sourcesUsed[0] is string) &&
+        isBoundedString(data.summaryFeedback, 0, 4000) &&
+        data.areasForImprovement is list && data.areasForImprovement.size() <= 15 &&
+        (data.areasForImprovement.size() == 0 || data.areasForImprovement[0] is string) &&
+        (!('questionPaperMeta' in data) || isValidFileMeta(data.questionPaperMeta)) &&
+        (!('answerSheetMeta' in data) || isValidFileMeta(data.answerSheetMeta)) &&
+        (!('markingSchemeMeta' in data) || isValidFileMeta(data.markingSchemeMeta)) &&
+        data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 150 &&
+        data.questions[0] is map &&
+        (!('omrTemplateId' in data) || isBoundedString(data.omrTemplateId, 1, 128)) &&
+        data.flaggedCount is int && data.flaggedCount >= 0 && data.flaggedCount <= 200 &&
+        data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 200 &&
+        data.partialCount is int && data.partialCount >= 0 && data.partialCount <= 200 &&
+        data.incorrectCount is int && data.incorrectCount >= 0 && data.incorrectCount <= 200 &&
+        data.skippedCount is int && data.skippedCount >= 0 && data.skippedCount <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, evalId) {
+      return data.keys().hasAll([
+          'userId', 'evaluationId', 'questionNumber', 'previousMarks',
+          'newMarks', 'reason', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'evaluationId', 'questionNumber', 'previousMarks',
+          'newMarks', 'reason', 'createdAt'
+        ]) &&
+        data.userId == request.auth.uid &&
+        data.evaluationId == evalId &&
+        isBoundedString(data.questionNumber, 1, 32) &&
+        data.previousMarks is number && data.previousMarks >= 0 && data.previousMarks <= 1000 &&
+        data.newMarks is number && data.newMarks >= 0 && data.newMarks <= 1000 &&
+        isBoundedString(data.reason, 1, 500) &&
+        data.createdAt == request.time;
+    }
+
+    function isValidOmrTemplate(data, templateId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'sheetCode', 'title', 'board', 'className',
+          'subject', 'questionCount', 'optionsPerQuestion', 'marksPerCorrect',
+          'negativeMarking', 'answerKey', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'sheetCode', 'title', 'board', 'className',
+          'subject', 'questionCount', 'optionsPerQuestion', 'marksPerCorrect',
+          'negativeMarking', 'answerKey', 'createdAt'
+        ]) &&
+        data.id == templateId &&
+        data.userId == request.auth.uid &&
+        isBoundedString(data.sheetCode, 4, 64) &&
+        isBoundedString(data.title, 1, 160) &&
+        isBoundedString(data.board, 1, 64) &&
+        isBoundedString(data.className, 1, 32) &&
+        isBoundedString(data.subject, 1, 80) &&
+        data.questionCount is int && data.questionCount >= 5 && data.questionCount <= 100 &&
+        data.optionsPerQuestion is int && data.optionsPerQuestion >= 4 && data.optionsPerQuestion <= 5 &&
+        data.marksPerCorrect is number && data.marksPerCorrect > 0 && data.marksPerCorrect <= 10 &&
+        data.negativeMarking is number && data.negativeMarking >= 0 && data.negativeMarking <= 5 &&
+        data.answerKey is list && data.answerKey.size() == data.questionCount &&
+        data.answerKey[0] is string &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUsagePeriod(data, periodId) {
+      return data.keys().hasAll(['userId', 'monthKey', 'subjectiveUsed', 'omrUsed', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'monthKey', 'subjectiveUsed', 'omrUsed', 'updatedAt']) &&
+        data.userId == request.auth.uid &&
+        isBoundedString(data.monthKey, 7, 7) &&
+        data.monthKey.matches('^\\d{4}-\\d{2}$') &&
+        periodId == (request.auth.uid + '_' + data.monthKey) &&
+        data.subjectiveUsed is int && data.subjectiveUsed >= 0 && data.subjectiveUsed <= 1000000 &&
+        data.omrUsed is int && data.omrUsed >= 0 && data.omrUsed <= 1000000 &&
+        data.updatedAt == request.time;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'role', 'defaultBoard', 'defaultClass', 'themePreference', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /private/info {
+        allow get: if isValidId(userId) && isOwner(userId);
+        allow create, update: if isValidId(userId) && isOwner(userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isOwner(userId);
+      }
+    }
+
+    match /evaluations/{evaluationId} {
+      allow get: if isValidId(evaluationId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(evaluationId) && isVerifiedUser() &&
+        isValidEvaluation(incoming(), evaluationId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(evaluationId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid &&
+        isValidEvaluation(incoming(), evaluationId) &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'questions', 'obtainedMarks', 'percentage', 'status',
+          'flaggedCount', 'correctCount', 'partialCount', 'incorrectCount',
+          'skippedCount', 'updatedAt'
+        ]);
+      allow delete: if isValidId(evaluationId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid;
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(evaluationId) && isValidId(logId) && isVerifiedUser() &&
+          get(/databases/$(database)/documents/evaluations/$(evaluationId)).data.userId == request.auth.uid;
+        allow list: if isValidId(evaluationId) && isVerifiedUser() &&
+          resource.data.userId == request.auth.uid;
+        allow create: if isValidId(evaluationId) && isValidId(logId) && isVerifiedUser() &&
+          isValidAuditLog(incoming(), evaluationId) &&
+          exists(/databases/$(database)/documents/evaluations/$(evaluationId)) &&
+          get(/databases/$(database)/documents/evaluations/$(evaluationId)).data.userId == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    match /omrTemplates/{templateId} {
+      allow get: if isValidId(templateId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(templateId) && isVerifiedUser() &&
+        isValidOmrTemplate(incoming(), templateId) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(templateId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid;
+    }
+
+    match /usagePeriods/{periodId} {
+      allow get: if isValidId(periodId) && isVerifiedUser() &&
+        periodId.matches('^' + request.auth.uid + '_\\d{4}-\\d{2}$') &&
+        (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(periodId) && isVerifiedUser() &&
+        isValidUsagePeriod(incoming(), periodId);
+      allow update: if isValidId(periodId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid &&
+        isValidUsagePeriod(incoming(), periodId) &&
+        incoming().userId == existing().userId &&
+        incoming().monthKey == existing().monthKey &&
+        incoming().subjectiveUsed >= existing().subjectiveUsed &&
+        incoming().omrUsed >= existing().omrUsed &&
+        (incoming().subjectiveUsed - existing().subjectiveUsed) <= 1 &&
+        (incoming().omrUsed - existing().omrUsed) <= 1;
+      allow delete: if false;
+    }
+  }
+}
