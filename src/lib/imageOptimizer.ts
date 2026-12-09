@@ -8,6 +8,7 @@ export interface OptimizeImageOptions {
   maxDimension?: number;
   quality?: number;
   skipIfUnderBytes?: number;
+  targetMaxBytes?: number;
 }
 
 function loadHtmlImage(url: string): Promise<HTMLImageElement> {
@@ -25,18 +26,20 @@ function replaceExtensionWithJpg(filename: string): string {
   return `${base}.jpg`;
 }
 
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+}
+
 export async function optimizeImageForUpload(
   file: File,
   options: OptimizeImageOptions = {}
 ): Promise<File> {
-  const maxDimension = options.maxDimension ?? 1800;
-  const quality = options.quality ?? 0.82;
-  const skipIfUnderBytes = options.skipIfUnderBytes ?? 350 * 1024;
+  const maxDimension = options.maxDimension ?? 1280;
+  const quality = options.quality ?? 0.74;
+  const skipIfUnderBytes = options.skipIfUnderBytes ?? 150 * 1024;
+  const targetMaxBytes = options.targetMaxBytes ?? 340 * 1024;
 
   const isStandardJpgOrPng = file.type === 'image/jpeg' || file.type === 'image/jpg' || file.type === 'image/png';
-  if (isStandardJpgOrPng && file.size <= skipIfUnderBytes) {
-    return file;
-  }
 
   let width = 0;
   let height = 0;
@@ -67,6 +70,12 @@ export async function optimizeImageForUpload(
     }
 
     const longest = Math.max(width, height);
+
+    // Only skip if both pixel dimensions AND byte size are already compact
+    if (isStandardJpgOrPng && longest <= maxDimension && file.size <= skipIfUnderBytes) {
+      return file;
+    }
+
     const scale = longest > maxDimension ? maxDimension / longest : 1;
     const targetWidth = Math.max(1, Math.round(width * scale));
     const targetHeight = Math.max(1, Math.round(height * scale));
@@ -82,21 +91,29 @@ export async function optimizeImageForUpload(
     // White background prevents transparent PNGs from turning black in JPEG encoding
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, targetWidth, targetHeight);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     if (bitmap) {
       ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
     } else if (fallbackImg) {
       ctx.drawImage(fallbackImg, 0, 0, targetWidth, targetHeight);
     }
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', quality)
-    );
-
+    let blob = await canvasToJpegBlob(canvas, quality);
     if (!blob) {
       return file;
     }
 
-    // Only keep compressed output if it reduced size or normalized a non-JPG/PNG gallery format
+    // Second pass if dense photo is still above target byte ceiling
+    if (blob.size > targetMaxBytes && quality > 0.58) {
+      const tighterQuality = Math.max(0.56, quality - 0.14);
+      const smallerBlob = await canvasToJpegBlob(canvas, tighterQuality);
+      if (smallerBlob && smallerBlob.size < blob.size) {
+        blob = smallerBlob;
+      }
+    }
+
+    // Only keep compressed output if we resized, normalized format, or reduced byte size
     if (isStandardJpgOrPng && scale === 1 && blob.size >= file.size) {
       return file;
     }
@@ -132,6 +149,9 @@ export async function parseErrorFromResponse(
 
   const trimmed = bodyText.trim();
   if (!trimmed) {
+    if (response.status === 400) {
+      return 'Server rejected the upload request (HTTP 400). Please check exam details and uploaded files, then retry.';
+    }
     return `${fallbackMessage} (HTTP ${response.status})`;
   }
 
@@ -139,6 +159,9 @@ export async function parseErrorFromResponse(
     const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
       return parsed.error;
+    }
+    if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+      return parsed.message;
     }
   } catch {
     // Non-JSON response (e.g., HTML error page from proxy/gateway)

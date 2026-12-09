@@ -89,6 +89,40 @@ export class GeminiEvaluatorProvider implements IAIEvaluatorProvider {
     declaredSources.push(`${input.board} ${input.className} ${input.subject} Curriculum Standards`);
     declaredSources.push('AI Subject Knowledge');
 
+    const allDocs = [
+      ...input.questionPapers,
+      ...input.answerSheets,
+      ...(input.markingSchemes ?? []),
+      ...(input.referenceMaterials ?? []),
+    ];
+    const totalRawBytes = allDocs.reduce((sum, d) => sum + d.buffer.length, 0);
+    const useGeminiFilesApi = totalRawBytes > 12 * 1024 * 1024;
+    const uploadedGeminiFileNames: string[] = [];
+
+    const toDocPart = async (doc: { buffer: Buffer; mimeType: string }) => {
+      if (!useGeminiFilesApi) {
+        return toInlinePart(doc);
+      }
+      const normalizedMime = doc.mimeType === 'image/jpg' ? 'image/jpeg' : doc.mimeType;
+      const blob = new Blob([new Uint8Array(doc.buffer)], { type: normalizedMime });
+      const uploaded = await ai.files.upload({
+        file: blob,
+        config: { mimeType: normalizedMime },
+      });
+      if (uploaded.name) {
+        uploadedGeminiFileNames.push(uploaded.name);
+      }
+      if (!uploaded.uri) {
+        return toInlinePart(doc);
+      }
+      return {
+        fileData: {
+          fileUri: uploaded.uri,
+          mimeType: uploaded.mimeType || normalizedMime,
+        },
+      };
+    };
+
     const parts: any[] = [
       {
         text: `You are Nexus Evaluator, a rigorous, fair, and transparent academic examiner specializing in ${input.board} (${input.className}) ${input.subject}.
@@ -114,139 +148,150 @@ STRICT EVALUATION RULES:
 9. Set needsReview = true and explain why in reviewReason whenever handwriting is illegible, cut off, ambiguous, or confidenceScore < 0.70.
 10. Provide a clear, constructive explanation for the marks awarded or deducted on every question.`,
       },
-      { text: `--- QUESTION PAPER (${input.questionPapers.length} FILE(S)) ---` },
-      ...input.questionPapers.flatMap((doc, i) => [
-        { text: `[Question Paper File ${i + 1}: ${doc.originalName}]` },
-        toInlinePart(doc),
-      ]),
-      { text: `--- STUDENT ANSWER SHEET (${input.answerSheets.length} FILE(S)) ---` },
-      ...input.answerSheets.flatMap((doc, i) => [
-        { text: `[Answer Sheet File ${i + 1}: ${doc.originalName}]` },
-        toInlinePart(doc),
-      ]),
     ];
 
-    if (input.markingSchemes && input.markingSchemes.length > 0) {
-      parts.push({ text: `--- OFFICIAL MARKING SCHEME (${input.markingSchemes.length} FILE(S)) ---` });
-      for (let i = 0; i < input.markingSchemes.length; i++) {
-        parts.push({ text: `[Marking Scheme File ${i + 1}: ${input.markingSchemes[i].originalName}]` });
-        parts.push(toInlinePart(input.markingSchemes[i]));
-      }
-    }
-
-    if (input.referenceMaterials && input.referenceMaterials.length > 0) {
-      parts.push({ text: `--- REFERENCE MATERIAL (${input.referenceMaterials.length} FILE(S)) ---` });
-      for (let i = 0; i < input.referenceMaterials.length; i++) {
-        parts.push({ text: `[Reference File ${i + 1}: ${input.referenceMaterials[i].originalName}]` });
-        parts.push(toInlinePart(input.referenceMaterials[i]));
-      }
-    }
-
-    onProgress?.('identifying', 'Identifying questions, sub-questions, and marking rubric weights');
-
-    const totalDocCount =
-      input.questionPapers.length +
-      input.answerSheets.length +
-      (input.markingSchemes?.length ?? 0) +
-      (input.referenceMaterials?.length ?? 0);
-
-    let response;
     try {
-      response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: {
-            thinkingLevel: totalDocCount > 12 ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
-          },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              questions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    questionNumber: { type: Type.STRING, description: 'Question or sub-question label, e.g., Q1, Q2(a)' },
-                    questionText: { type: Type.STRING, description: 'Extracted question prompt from the question paper' },
-                    studentAnswer: { type: Type.STRING, description: 'Transcribed student answer or "Not attempted"' },
-                    expectedAnswer: { type: Type.STRING, description: 'Key expected points or model answer' },
-                    maxMarks: { type: Type.NUMBER, description: 'Maximum marks assigned to this question' },
-                    marksAwarded: { type: Type.NUMBER, description: 'Marks awarded between 0 and maxMarks' },
-                    status: { type: Type.STRING, description: 'One of: correct, partial, incorrect, skipped' },
-                    explanation: { type: Type.STRING, description: 'Transparent justification for awarded/deducted marks' },
-                    needsReview: { type: Type.BOOLEAN, description: 'True if handwriting is unclear or grading uncertain' },
-                    reviewReason: { type: Type.STRING, description: 'Reason why manual review is recommended' },
-                    confidenceScore: { type: Type.NUMBER, description: 'Confidence between 0 and 1' },
+      parts.push({ text: `--- QUESTION PAPER (${input.questionPapers.length} FILE(S)) ---` });
+      for (let i = 0; i < input.questionPapers.length; i++) {
+        parts.push({ text: `[Question Paper File ${i + 1}: ${input.questionPapers[i].originalName}]` });
+        parts.push(await toDocPart(input.questionPapers[i]));
+      }
+
+      parts.push({ text: `--- STUDENT ANSWER SHEET (${input.answerSheets.length} FILE(S)) ---` });
+      for (let i = 0; i < input.answerSheets.length; i++) {
+        parts.push({ text: `[Answer Sheet File ${i + 1}: ${input.answerSheets[i].originalName}]` });
+        parts.push(await toDocPart(input.answerSheets[i]));
+      }
+
+      if (input.markingSchemes && input.markingSchemes.length > 0) {
+        parts.push({ text: `--- OFFICIAL MARKING SCHEME (${input.markingSchemes.length} FILE(S)) ---` });
+        for (let i = 0; i < input.markingSchemes.length; i++) {
+          parts.push({ text: `[Marking Scheme File ${i + 1}: ${input.markingSchemes[i].originalName}]` });
+          parts.push(await toDocPart(input.markingSchemes[i]));
+        }
+      }
+
+      if (input.referenceMaterials && input.referenceMaterials.length > 0) {
+        parts.push({ text: `--- REFERENCE MATERIAL (${input.referenceMaterials.length} FILE(S)) ---` });
+        for (let i = 0; i < input.referenceMaterials.length; i++) {
+          parts.push({ text: `[Reference File ${i + 1}: ${input.referenceMaterials[i].originalName}]` });
+          parts.push(await toDocPart(input.referenceMaterials[i]));
+        }
+      }
+
+      onProgress?.('identifying', 'Identifying questions, sub-questions, and marking rubric weights');
+
+      const totalDocCount = allDocs.length;
+      const isNetlifyServerless = Boolean(process.env.NETLIFY || process.env.NETLIFY_BLOBS_CONTEXT);
+      const selectedThinkingLevel =
+        totalDocCount > 10 || (isNetlifyServerless && totalDocCount > 4)
+          ? ThinkingLevel.LOW
+          : ThinkingLevel.MEDIUM;
+
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            thinkingConfig: {
+              thinkingLevel: selectedThinkingLevel,
+            },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      questionNumber: { type: Type.STRING, description: 'Question or sub-question label, e.g., Q1, Q2(a)' },
+                      questionText: { type: Type.STRING, description: 'Extracted question prompt from the question paper' },
+                      studentAnswer: { type: Type.STRING, description: 'Transcribed student answer or "Not attempted"' },
+                      expectedAnswer: { type: Type.STRING, description: 'Key expected points or model answer' },
+                      maxMarks: { type: Type.NUMBER, description: 'Maximum marks assigned to this question' },
+                      marksAwarded: { type: Type.NUMBER, description: 'Marks awarded between 0 and maxMarks' },
+                      status: { type: Type.STRING, description: 'One of: correct, partial, incorrect, skipped' },
+                      explanation: { type: Type.STRING, description: 'Transparent justification for awarded/deducted marks' },
+                      needsReview: { type: Type.BOOLEAN, description: 'True if handwriting is unclear or grading uncertain' },
+                      reviewReason: { type: Type.STRING, description: 'Reason why manual review is recommended' },
+                      confidenceScore: { type: Type.NUMBER, description: 'Confidence between 0 and 1' },
+                    },
+                    required: [
+                      'questionNumber',
+                      'questionText',
+                      'studentAnswer',
+                      'expectedAnswer',
+                      'maxMarks',
+                      'marksAwarded',
+                      'status',
+                      'explanation',
+                      'needsReview',
+                      'confidenceScore',
+                    ],
                   },
-                  required: [
-                    'questionNumber',
-                    'questionText',
-                    'studentAnswer',
-                    'expectedAnswer',
-                    'maxMarks',
-                    'marksAwarded',
-                    'status',
-                    'explanation',
-                    'needsReview',
-                    'confidenceScore',
-                  ],
+                },
+                summaryFeedback: { type: Type.STRING, description: 'Overall performance summary and diagnostic notes' },
+                areasForImprovement: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: '3 to 6 specific conceptual or presentation areas to improve',
                 },
               },
-              summaryFeedback: { type: Type.STRING, description: 'Overall performance summary and diagnostic notes' },
-              areasForImprovement: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: '3 to 6 specific conceptual or presentation areas to improve',
-              },
+              required: ['questions', 'summaryFeedback', 'areasForImprovement'],
             },
-            required: ['questions', 'summaryFeedback', 'areasForImprovement'],
           },
-        },
-      });
-    } catch (apiErr: any) {
-      const rawMsg = apiErr instanceof Error ? apiErr.message : String(apiErr);
-      if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
-        throw new Error('AI evaluation service is temporarily busy (rate limit). Please wait a moment and retry.');
+        });
+      } catch (apiErr: any) {
+        const rawMsg = apiErr instanceof Error ? apiErr.message : String(apiErr);
+        if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
+          throw new Error('AI evaluation service is temporarily busy (rate limit). Please wait a moment and retry.');
+        }
+        if (rawMsg.includes('too large') || rawMsg.includes('exceeds') || rawMsg.includes('413')) {
+          throw new Error('Combined document payload exceeds the AI engine limit. Please upload fewer or lower-resolution pages.');
+        }
+        throw new Error(`AI evaluation error: ${rawMsg}`);
       }
-      if (rawMsg.includes('too large') || rawMsg.includes('exceeds') || rawMsg.includes('413')) {
-        throw new Error('Combined document payload exceeds the AI engine limit. Please upload fewer or lower-resolution pages.');
+
+      onProgress?.('grading', 'Validating awarded marks and rubric constraints');
+
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        throw new Error('Evaluation model returned an empty response. Please verify the uploaded files are legible.');
       }
-      throw new Error(`AI evaluation error: ${rawMsg}`);
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw new Error('Failed to parse structured evaluation output from AI engine.');
+      }
+
+      const rawQuestions: any[] = Array.isArray(parsed.questions) ? parsed.questions : [];
+      if (rawQuestions.length === 0) {
+        throw new Error('No questions could be extracted from the uploaded question paper. Please check file clarity.');
+      }
+
+      onProgress?.('preparing', 'Compiling question-wise report and improvement insights');
+
+      const normalizedQuestions = rawQuestions.slice(0, 150).map(normalizeQuestionResult);
+
+      return {
+        questions: normalizedQuestions,
+        sourcesUsed: declaredSources,
+        summaryFeedback: String(parsed.summaryFeedback || 'Evaluation completed successfully.').slice(0, 4000),
+        areasForImprovement: Array.isArray(parsed.areasForImprovement)
+          ? parsed.areasForImprovement.slice(0, 15).map((s: any) => String(s).slice(0, 300))
+          : [],
+      };
+    } finally {
+      if (uploadedGeminiFileNames.length > 0) {
+        await Promise.allSettled(
+          uploadedGeminiFileNames.map((name) => ai.files.delete({ name }))
+        );
+      }
     }
-
-    onProgress?.('grading', 'Validating awarded marks and rubric constraints');
-
-    const rawText = response.text?.trim();
-    if (!rawText) {
-      throw new Error('Evaluation model returned an empty response. Please verify the uploaded files are legible.');
-    }
-
-    let parsed: any;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      throw new Error('Failed to parse structured evaluation output from AI engine.');
-    }
-
-    const rawQuestions: any[] = Array.isArray(parsed.questions) ? parsed.questions : [];
-    if (rawQuestions.length === 0) {
-      throw new Error('No questions could be extracted from the uploaded question paper. Please check file clarity.');
-    }
-
-    onProgress?.('preparing', 'Compiling question-wise report and improvement insights');
-
-    const normalizedQuestions = rawQuestions.slice(0, 150).map(normalizeQuestionResult);
-
-    return {
-      questions: normalizedQuestions,
-      sourcesUsed: declaredSources,
-      summaryFeedback: String(parsed.summaryFeedback || 'Evaluation completed successfully.').slice(0, 4000),
-      areasForImprovement: Array.isArray(parsed.areasForImprovement)
-        ? parsed.areasForImprovement.slice(0, 15).map((s: any) => String(s).slice(0, 300))
-        : [],
-    };
   }
 }
 

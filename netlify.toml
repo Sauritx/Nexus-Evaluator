@@ -1,8 +1,18 @@
 [build]
-  command = "bun run build"
+  command = "npm run build"
   publish = "dist"
+  functions = "netlify/functions"
 
-[dev]
-  framework = "#custom"
-  command = "npx vite"
-  targetPort = 5173
+[functions]
+  node_bundler = "esbuild"
+  included_files = ["firebase-applet-config.json"]
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Cross-Origin-Opener-Policy = "same-origin-allow-popups"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

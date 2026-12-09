@@ -93,8 +93,10 @@ export function FileDropzone({
 
         const file = isImage
           ? await optimizeImageForUpload(rawFile, {
-              maxDimension: multiple ? 1800 : 2200,
-              quality: multiple ? 0.82 : 0.88,
+              maxDimension: multiple ? 1280 : 1500,
+              quality: multiple ? 0.74 : 0.80,
+              targetMaxBytes: multiple ? 340 * 1024 : 480 * 1024,
+              skipIfUnderBytes: multiple ? 150 * 1024 : 180 * 1024,
             })
           : rawFile;
 

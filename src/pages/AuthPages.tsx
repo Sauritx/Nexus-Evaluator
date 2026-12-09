@@ -62,6 +62,19 @@ export function AuthPages({ initialMode, onBackToLanding }: AuthPagesProps) {
         'पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।'
       );
     }
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return tr(
+        `Domain "${host}" is not authorized in Firebase Authentication yet. Add "${host}" under Firebase Console > Authentication > Settings > Authorized domains.`,
+        `डोमेन "${host}" अभी Firebase Authentication में अधिकृत नहीं है। कृपया इसे Firebase Console > Authentication > Settings > Authorized domains में जोड़ें।`
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      return tr(
+        'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.',
+        'ब्राउज़र ने साइन-इन पॉपअप को ब्लॉक कर दिया। कृपया इस साइट के लिए पॉपअप की अनुमति दें।'
+      );
+    }
     if (code === 'auth/popup-closed-by-user') {
       return tr(
         'Google sign-in window was closed before completing.',

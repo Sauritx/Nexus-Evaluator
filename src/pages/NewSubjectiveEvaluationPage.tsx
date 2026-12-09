@@ -93,9 +93,12 @@ export function NewSubjectiveEvaluationPage({
     }
   };
 
+  const parsedMaxMarks = Number(maxMarks);
+  const maxMarksValid = Number.isFinite(parsedMaxMarks) && parsedMaxMarks > 0 && parsedMaxMarks <= 1000;
+
   const canProceed = () => {
     if (step === 0) {
-      return examName.trim().length > 0 && subject.trim().length > 0 && Number(maxMarks) > 0;
+      return examName.trim().length > 0 && subject.trim().length > 0 && maxMarksValid;
     }
     if (step === 1) return questionPapers.length > 0;
     if (step === 2) return answerSheets.length > 0;
@@ -111,37 +114,20 @@ export function NewSubjectiveEvaluationPage({
     setActiveStage('validating');
 
     try {
-      const token = await getIdToken();
       const allSelected = [...questionPapers, ...answerSheets, ...markingSchemes, ...referenceMaterials];
       const totalBytes = allSelected.reduce((sum, item) => sum + item.file.size, 0);
-      const DIRECT_UPLOAD_THRESHOLD = 18 * 1024 * 1024;
-      const BATCH_MAX_BYTES = 14 * 1024 * 1024;
+      const DIRECT_UPLOAD_THRESHOLD = 2.5 * 1024 * 1024;
+      const BATCH_MAX_BYTES = 2.5 * 1024 * 1024;
+      const CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+      const MAX_FILES_PER_BATCH = 15;
 
-      let response: Response;
+      const parsedDuration = durationMinutes.trim() ? Number(durationMinutes.trim()) : undefined;
+      const validDuration =
+        parsedDuration !== undefined && Number.isFinite(parsedDuration) && parsedDuration > 0
+          ? parsedDuration
+          : undefined;
 
-      if (totalBytes <= DIRECT_UPLOAD_THRESHOLD) {
-        const formData = new FormData();
-        formData.append('examName', examName.trim());
-        formData.append('board', board);
-        formData.append('className', className);
-        formData.append('subject', subject.trim());
-        formData.append('maxMarks', maxMarks);
-        if (durationMinutes.trim()) formData.append('durationMinutes', durationMinutes.trim());
-        if (referenceNotes.trim()) formData.append('referenceNotes', referenceNotes.trim());
-
-        for (const item of questionPapers) formData.append('questionPaper', item.file);
-        for (const item of answerSheets) formData.append('answerSheet', item.file);
-        for (const item of markingSchemes) formData.append('markingScheme', item.file);
-        for (const item of referenceMaterials) formData.append('referenceMaterial', item.file);
-
-        response = await fetch('/api/evaluations/subjective', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-          body: formData,
-        });
-      } else {
+      const runStagedUploadAndStart = async (): Promise<Response> => {
         const sessionId = `nx_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
         const fieldGroups: Array<{ field: string; items: SelectedFileEntry[] }> = [
           { field: 'questionPaper', items: questionPapers },
@@ -150,15 +136,73 @@ export function NewSubjectiveEvaluationPage({
           { field: 'referenceMaterial', items: referenceMaterials },
         ];
 
-        const uploadFieldBatches = async (field: string, items: SelectedFileEntry[]) => {
+        const uploadLargeFileInChunks = async (field: string, entry: SelectedFileEntry, fileIndex: number) => {
+          const totalChunks = Math.ceil(entry.file.size / CHUNK_SIZE_BYTES);
+          for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+            const start = chunkIndex * CHUNK_SIZE_BYTES;
+            const end = Math.min(entry.file.size, start + CHUNK_SIZE_BYTES);
+            const slice = entry.file.slice(start, end);
+
+            const chunkForm = new FormData();
+            chunkForm.append('sessionId', sessionId);
+            chunkForm.append('field', field);
+            chunkForm.append('fileIndex', String(fileIndex));
+            chunkForm.append('chunkIndex', String(chunkIndex));
+            chunkForm.append('totalChunks', String(totalChunks));
+            chunkForm.append('originalName', entry.file.name);
+            chunkForm.append(
+              'mimeType',
+              entry.file.type || (entry.file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg')
+            );
+            chunkForm.append('chunk', slice, `${entry.file.name}.part${chunkIndex}`);
+
+            setStageLog((prev) => [
+              ...prev,
+              {
+                stage: 'validating',
+                message: tr(
+                  `Uploading ${entry.file.name} (part ${chunkIndex + 1}/${totalChunks})`,
+                  `${entry.file.name} अपलोड हो रहा है (भाग ${chunkIndex + 1}/${totalChunks})`
+                ),
+              },
+            ]);
+
+            const freshToken = await getIdToken();
+            const chunkRes = await fetch('/api/evaluations/subjective/upload-chunk', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${freshToken}`,
+              },
+              body: chunkForm,
+            });
+            if (!chunkRes.ok) {
+              throw new Error(await parseErrorFromResponse(chunkRes, 'Failed to upload file chunk.'));
+            }
+          }
+        };
+
+        const uploadFieldDocuments = async (field: string, items: SelectedFileEntry[]) => {
           let idx = 0;
           while (idx < items.length) {
+            const current = items[idx];
+            if (current.file.size > BATCH_MAX_BYTES) {
+              await uploadLargeFileInChunks(field, current, idx);
+              idx++;
+              continue;
+            }
+
             const batch: SelectedFileEntry[] = [];
             let batchBytes = 0;
             const startIndex = idx;
             while (idx < items.length) {
               const candidate = items[idx];
-              if (batch.length > 0 && batchBytes + candidate.file.size > BATCH_MAX_BYTES) {
+              if (candidate.file.size > BATCH_MAX_BYTES) {
+                break;
+              }
+              if (
+                batch.length > 0 &&
+                (batchBytes + candidate.file.size > BATCH_MAX_BYTES || batch.length >= MAX_FILES_PER_BATCH)
+              ) {
                 break;
               }
               batch.push(candidate);
@@ -179,16 +223,17 @@ export function NewSubjectiveEvaluationPage({
               {
                 stage: 'validating',
                 message: tr(
-                  `Uploading ${field} batch (${startIndex + 1}–${startIndex + batch.length} of ${items.length})`,
-                  `${field} बैच अपलोड हो रहा है (${items.length} में से ${startIndex + 1}–${startIndex + batch.length})`
+                  `Uploading ${field} (${startIndex + 1}–${startIndex + batch.length} of ${items.length})`,
+                  `${field} अपलोड हो रहा है (${items.length} में से ${startIndex + 1}–${startIndex + batch.length})`
                 ),
               },
             ]);
 
+            const freshToken = await getIdToken();
             const batchRes = await fetch('/api/evaluations/subjective/upload-batch', {
               method: 'POST',
               headers: {
-                Authorization: `Bearer ${token}`,
+                Authorization: `Bearer ${freshToken}`,
               },
               body: batchForm,
             });
@@ -200,15 +245,16 @@ export function NewSubjectiveEvaluationPage({
 
         for (const group of fieldGroups) {
           if (group.items.length > 0) {
-            await uploadFieldBatches(group.field, group.items);
+            await uploadFieldDocuments(group.field, group.items);
           }
         }
 
-        response = await fetch('/api/evaluations/subjective/from-session', {
+        const finalToken = await getIdToken();
+        return fetch('/api/evaluations/subjective/from-session', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${finalToken}`,
           },
           body: JSON.stringify({
             sessionId,
@@ -216,11 +262,62 @@ export function NewSubjectiveEvaluationPage({
             board,
             className,
             subject: subject.trim(),
-            maxMarks: Number(maxMarks),
-            durationMinutes: durationMinutes.trim() ? Number(durationMinutes.trim()) : undefined,
+            maxMarks: parsedMaxMarks,
+            durationMinutes: validDuration,
             referenceNotes: referenceNotes.trim() || undefined,
           }),
         });
+      };
+
+      let response: Response;
+
+      if (totalBytes <= DIRECT_UPLOAD_THRESHOLD) {
+        const token = await getIdToken();
+        const formData = new FormData();
+        formData.append('examName', examName.trim());
+        formData.append('board', board);
+        formData.append('className', className);
+        formData.append('subject', subject.trim());
+        formData.append('maxMarks', String(parsedMaxMarks));
+        if (validDuration !== undefined) formData.append('durationMinutes', String(validDuration));
+        if (referenceNotes.trim()) formData.append('referenceNotes', referenceNotes.trim());
+
+        for (const item of questionPapers) formData.append('questionPaper', item.file);
+        for (const item of answerSheets) formData.append('answerSheet', item.file);
+        for (const item of markingSchemes) formData.append('markingScheme', item.file);
+        for (const item of referenceMaterials) formData.append('referenceMaterial', item.file);
+
+        const directRes = await fetch('/api/evaluations/subjective', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+          body: formData,
+        });
+
+        if (!directRes.ok && (directRes.status === 413 || directRes.status === 400)) {
+          const cloneText = (await directRes.clone().text().catch(() => '')).trim();
+          let hasExplicitValidationError = false;
+          if (cloneText.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(cloneText);
+              if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+                hasExplicitValidationError = true;
+              }
+            } catch {
+              // Fall back to staged upload when non-JSON 400/413 occurs
+            }
+          }
+          if (!hasExplicitValidationError) {
+            response = await runStagedUploadAndStart();
+          } else {
+            response = directRes;
+          }
+        } else {
+          response = directRes;
+        }
+      } else {
+        response = await runStagedUploadAndStart();
       }
 
       if (!response.ok) {
@@ -511,6 +608,11 @@ export function NewSubjectiveEvaluationPage({
                   onChange={(e) => setMaxMarks(e.target.value)}
                   className="w-full px-3 py-2.5 text-sm rounded-xl border border-[#DCEBE9] dark:border-[#245058] bg-white dark:bg-[#0B272D] tabular-nums"
                 />
+                {maxMarks.trim() !== '' && !maxMarksValid && (
+                  <p className="text-[11px] text-[#D96C64] dark:text-[#F08A80] mt-1">
+                    {tr('Enter maximum marks between 1 and 1000.', '1 से 1000 के बीच अधिकतम अंक दर्ज करें।')}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1.5">

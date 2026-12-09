@@ -2,26 +2,32 @@ import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import path from 'path';
-import fs from 'fs/promises';
+import { createServer as createViteServer } from 'vite';
 import { USAGE_LIMITS } from './server/config.ts';
 import { requireAuth, type AuthenticatedRequest } from './server/auth.ts';
 import {
   assertWithinQuota,
   checkRateLimit,
   getUserUsage,
-  incrementUserUsage,
   syncFloorUsage,
 } from './server/usageStore.ts';
-import { validateUploadedDocument, validateUploadedDocumentGroup, type UploadedDoc } from './server/services/documentValidator.ts';
-import { GeminiEvaluatorProvider, detectExistingOmrWithVision } from './server/ai/geminiEvaluator.ts';
-import { scoreOmrDeterministically, type OmrBubbleDetectionInput } from './server/services/omrEngine.ts';
+import type { UploadedDoc } from './server/services/documentValidator.ts';
+import {
+  cleanupStagedSession,
+  loadStagedSession,
+  saveStagedBatch,
+  saveStagedChunk,
+  SESSION_ID_REGEX,
+  VALID_UPLOAD_FIELDS,
+} from './server/services/stagingStore.ts';
+import {
+  runOmrEvaluationCore,
+  runSubjectiveEvaluationCore,
+} from './server/services/evaluationRunner.ts';
 import type { ClassLevel, EducationBoard } from './src/shared/types.ts';
 
 const app = express();
-const PORT = 3000;
-const STAGED_UPLOAD_ROOT = '/tmp/nexus-subjective-uploads';
-const VALID_UPLOAD_FIELDS = new Set(['questionPaper', 'answerSheet', 'markingScheme', 'referenceMaterial']);
-const SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '5mb' }));
@@ -30,11 +36,25 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: USAGE_LIMITS.maxFileSizeBytes,
-    files: 160,
+    files: 250,
   },
 });
 
-const evaluatorProvider = new GeminiEvaluatorProvider();
+function runMulter(middleware: express.RequestHandler): express.RequestHandler {
+  return (req, res, next) => {
+    middleware(req, res, (err: any) => {
+      if (err) {
+        const msg =
+          err instanceof multer.MulterError
+            ? `Upload error (${err.code}): ${err.message}`
+            : `Upload error: ${err instanceof Error ? err.message : 'Invalid multipart upload payload.'}`;
+        res.status(400).json({ error: msg });
+        return;
+      }
+      next();
+    });
+  };
+}
 
 function toUploadedDocs(files: Express.Multer.File[] | undefined): UploadedDoc[] {
   if (!files) return [];
@@ -44,28 +64,6 @@ function toUploadedDocs(files: Express.Multer.File[] | undefined): UploadedDoc[]
     mimeType: f.mimetype,
     size: f.size,
   }));
-}
-
-async function cleanupExpiredStagedUploads(): Promise<void> {
-  try {
-    const entries = await fs.readdir(STAGED_UPLOAD_ROOT, { withFileTypes: true });
-    const cutoff = Date.now() - 30 * 60 * 1000;
-    for (const userEntry of entries) {
-      if (!userEntry.isDirectory()) continue;
-      const userDir = path.join(STAGED_UPLOAD_ROOT, userEntry.name);
-      const sessions = await fs.readdir(userDir, { withFileTypes: true });
-      for (const s of sessions) {
-        if (!s.isDirectory()) continue;
-        const sPath = path.join(userDir, s.name);
-        const stat = await fs.stat(sPath);
-        if (stat.mtimeMs < cutoff) {
-          await fs.rm(sPath, { recursive: true, force: true });
-        }
-      }
-    }
-  } catch {
-    // Ignore cleanup errors when root does not exist yet
-  }
 }
 
 async function runSubjectiveEvaluationStream(params: {
@@ -85,23 +83,7 @@ async function runSubjectiveEvaluationStream(params: {
   refFiles: UploadedDoc[];
   onAfter?: () => Promise<void>;
 }) {
-  const {
-    req,
-    res,
-    uid,
-    examName,
-    board,
-    className,
-    subject,
-    maxMarks,
-    durationMinutes,
-    referenceNotes,
-    qpFiles,
-    asFiles,
-    msFiles,
-    refFiles,
-    onAfter,
-  } = params;
+  const { req, res, onAfter, ...evalParams } = params;
 
   req.setTimeout(0);
   res.setTimeout(0);
@@ -118,98 +100,10 @@ async function runSubjectiveEvaluationStream(params: {
 
   const heartbeatTimer = setInterval(() => {
     emit({ stage: 'heartbeat' });
-  }, 10_000);
+  }, 5_000);
 
   try {
-    emit({ stage: 'validating', message: 'Validating document formats, file sizes, and page counts' });
-
-    const questionPaperMeta = await validateUploadedDocumentGroup(
-      qpFiles,
-      USAGE_LIMITS.maxSubjectivePages,
-      'Question Paper'
-    );
-
-    const answerSheetMeta = await validateUploadedDocumentGroup(
-      asFiles,
-      USAGE_LIMITS.maxSubjectivePages,
-      'Answer Sheet'
-    );
-
-    let markingSchemeMeta;
-    if (msFiles.length > 0) {
-      markingSchemeMeta = await validateUploadedDocumentGroup(
-        msFiles,
-        USAGE_LIMITS.maxSubjectivePages,
-        'Marking Scheme'
-      );
-    }
-
-    if (refFiles.length > 0) {
-      await validateUploadedDocumentGroup(
-        refFiles,
-        USAGE_LIMITS.maxSubjectivePages,
-        'Reference Material'
-      );
-    }
-
-    const aiResult = await evaluatorProvider.evaluateSubjectivePaper(
-      {
-        examName,
-        board,
-        className,
-        subject,
-        maxMarks,
-        durationMinutes,
-        questionPapers: qpFiles,
-        answerSheets: asFiles,
-        markingSchemes: msFiles.length > 0 ? msFiles : undefined,
-        referenceMaterials: refFiles.length > 0 ? refFiles : undefined,
-        referenceNotes,
-      },
-      (stage, message) => emit({ stage, message })
-    );
-
-    // Deterministic backend totals computation
-    const sumExtractedMax = aiResult.questions.reduce((acc, q) => acc + q.maxMarks, 0);
-    const effectiveMax = sumExtractedMax > 0 ? Math.round(sumExtractedMax * 100) / 100 : maxMarks;
-    const rawObtained = aiResult.questions.reduce((acc, q) => acc + q.marksAwarded, 0);
-    const obtainedMarks = Math.min(effectiveMax, Math.round(rawObtained * 100) / 100);
-    const percentage = effectiveMax > 0 ? Math.round((obtainedMarks / effectiveMax) * 1000) / 10 : 0;
-
-    const correctCount = aiResult.questions.filter((q) => q.status === 'correct').length;
-    const partialCount = aiResult.questions.filter((q) => q.status === 'partial').length;
-    const incorrectCount = aiResult.questions.filter((q) => q.status === 'incorrect').length;
-    const skippedCount = aiResult.questions.filter((q) => q.status === 'skipped').length;
-    const flaggedCount = aiResult.questions.filter((q) => q.needsReview).length;
-
-    const updatedUsage = incrementUserUsage(uid, 'subjective');
-
-    const evaluationPayload = {
-      type: 'subjective' as const,
-      examName: examName.slice(0, 160),
-      board,
-      className,
-      subject: subject.slice(0, 80),
-      ...(durationMinutes && Number.isFinite(durationMinutes) ? { durationMinutes: Math.round(durationMinutes) } : {}),
-      maxMarks: effectiveMax,
-      obtainedMarks,
-      percentage,
-      status: flaggedCount > 0 ? ('needs_review' as const) : ('completed' as const),
-      sourcesUsed: aiResult.sourcesUsed,
-      summaryFeedback: aiResult.summaryFeedback,
-      areasForImprovement: aiResult.areasForImprovement,
-      questionPaperMeta,
-      answerSheetMeta,
-      ...(markingSchemeMeta ? { markingSchemeMeta } : {}),
-      questions: aiResult.questions,
-      flaggedCount,
-      correctCount,
-      partialCount,
-      incorrectCount,
-      skippedCount,
-    };
-
-    emit({ stage: 'complete', message: 'Evaluation report ready', evaluation: evaluationPayload, usage: updatedUsage });
+    await runSubjectiveEvaluationCore(evalParams, emit);
     if (!res.writableEnded) res.end();
   } catch (err: any) {
     console.error('Subjective evaluation error:', err);
@@ -253,9 +147,9 @@ app.post('/api/usage/sync', requireAuth, (req: AuthenticatedRequest, res) => {
 app.post(
   '/api/evaluations/subjective/upload-batch',
   requireAuth,
-  upload.array('files', 50),
+  runMulter(upload.array('files', 50)),
   async (req: AuthenticatedRequest, res) => {
-    const uid = req.user!.uid.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const uid = req.user!.uid;
     const sessionId = String(req.body?.sessionId || '').trim();
     const field = String(req.body?.field || '').trim();
     const startIndex = Math.max(0, Number(req.body?.startIndex) || 0);
@@ -276,38 +170,82 @@ app.post(
     }
 
     try {
-      await cleanupExpiredStagedUploads();
-      const fieldDir = path.join(STAGED_UPLOAD_ROOT, uid, sessionId, field);
-      await fs.mkdir(fieldDir, { recursive: true });
-
-      for (let i = 0; i < uploaded.length; i++) {
-        const doc = uploaded[i];
-        await validateUploadedDocument(doc, USAGE_LIMITS.maxSubjectivePages, doc.originalName);
-        const idxPrefix = String(startIndex + i).padStart(4, '0');
-        const safeName = doc.originalName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-        const targetPath = path.join(fieldDir, `${idxPrefix}__${safeName}`);
-        const metaPath = `${targetPath}.meta.json`;
-        await fs.writeFile(targetPath, doc.buffer);
-        await fs.writeFile(
-          metaPath,
-          JSON.stringify({
-            originalName: doc.originalName,
-            mimeType: doc.mimeType,
-            size: doc.size,
-          })
-        );
-      }
-
-      res.json({ ok: true, count: uploaded.length });
+      const count = await saveStagedBatch({
+        uid,
+        sessionId,
+        field,
+        startIndex,
+        docs: uploaded,
+      });
+      res.json({ ok: true, count });
     } catch (err: any) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Batch upload failed.' });
     }
   }
 );
 
+app.post(
+  '/api/evaluations/subjective/upload-chunk',
+  requireAuth,
+  runMulter(upload.single('chunk')),
+  async (req: AuthenticatedRequest, res) => {
+    const uid = req.user!.uid;
+    const sessionId = String(req.body?.sessionId || '').trim();
+    const field = String(req.body?.field || '').trim();
+    const fileIndex = Number.parseInt(String(req.body?.fileIndex ?? '-1'), 10);
+    const chunkIndex = Number.parseInt(String(req.body?.chunkIndex ?? '-1'), 10);
+    const totalChunks = Number.parseInt(String(req.body?.totalChunks ?? '0'), 10);
+    const originalName = String(req.body?.originalName || 'document').slice(0, 200);
+    const mimeType = String(req.body?.mimeType || 'application/octet-stream').trim();
+
+    if (!SESSION_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid upload session identifier.' });
+      return;
+    }
+    if (!VALID_UPLOAD_FIELDS.has(field)) {
+      res.status(400).json({ error: 'Invalid document field specified.' });
+      return;
+    }
+    if (
+      !Number.isInteger(fileIndex) ||
+      fileIndex < 0 ||
+      fileIndex >= 200 ||
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      totalChunks > 100 ||
+      !Number.isInteger(chunkIndex) ||
+      chunkIndex < 0 ||
+      chunkIndex >= totalChunks
+    ) {
+      res.status(400).json({ error: 'Invalid chunk metadata.' });
+      return;
+    }
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      res.status(400).json({ error: 'Missing chunk payload.' });
+      return;
+    }
+
+    try {
+      const result = await saveStagedChunk({
+        uid,
+        sessionId,
+        field,
+        fileIndex,
+        chunkIndex,
+        totalChunks,
+        originalName,
+        mimeType,
+        chunkBuffer: req.file.buffer,
+      });
+      res.json({ ok: true, completed: result.completed });
+    } catch (err: any) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Chunk upload failed.' });
+    }
+  }
+);
+
 app.post('/api/evaluations/subjective/from-session', requireAuth, async (req: AuthenticatedRequest, res) => {
   const uid = req.user!.uid;
-  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
 
   if (!checkRateLimit(uid)) {
     res.status(429).json({ error: 'Too many requests. Please wait a minute before starting another evaluation.' });
@@ -331,7 +269,12 @@ app.post('/api/evaluations/subjective/from-session', requireAuth, async (req: Au
   const className = String(req.body?.className || 'Class 10') as ClassLevel;
   const subject = String(req.body?.subject || '').trim();
   const maxMarks = Number(req.body?.maxMarks);
-  const durationMinutes = req.body?.durationMinutes ? Number(req.body.durationMinutes) : undefined;
+  const rawDuration =
+    req.body?.durationMinutes !== undefined && req.body?.durationMinutes !== ''
+      ? Number(req.body.durationMinutes)
+      : undefined;
+  const durationMinutes =
+    rawDuration !== undefined && Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : undefined;
   const referenceNotes = req.body?.referenceNotes ? String(req.body.referenceNotes).slice(0, 4000) : undefined;
 
   if (!examName || !subject || !Number.isFinite(maxMarks) || maxMarks <= 0 || maxMarks > 1000) {
@@ -339,39 +282,10 @@ app.post('/api/evaluations/subjective/from-session', requireAuth, async (req: Au
     return;
   }
 
-  const sessionDir = path.join(STAGED_UPLOAD_ROOT, safeUid, sessionId);
-
-  const loadFieldDocs = async (field: string): Promise<UploadedDoc[]> => {
-    const dir = path.join(sessionDir, field);
-    let entries: string[] = [];
-    try {
-      entries = (await fs.readdir(dir)).filter((n) => !n.endsWith('.meta.json')).sort();
-    } catch {
-      return [];
-    }
-    const docs: UploadedDoc[] = [];
-    for (const fileName of entries) {
-      const filePath = path.join(dir, fileName);
-      const metaRaw = await fs.readFile(`${filePath}.meta.json`, 'utf8');
-      const meta = JSON.parse(metaRaw);
-      const buffer = await fs.readFile(filePath);
-      docs.push({
-        buffer,
-        originalName: meta.originalName,
-        mimeType: meta.mimeType,
-        size: buffer.length,
-      });
-    }
-    return docs;
-  };
-
-  const qpFiles = await loadFieldDocs('questionPaper');
-  const asFiles = await loadFieldDocs('answerSheet');
-  const msFiles = await loadFieldDocs('markingScheme');
-  const refFiles = await loadFieldDocs('referenceMaterial');
+  const { qpFiles, asFiles, msFiles, refFiles } = await loadStagedSession(uid, sessionId);
 
   if (qpFiles.length === 0 || asFiles.length === 0) {
-    await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    await cleanupStagedSession(uid, sessionId);
     res.status(400).json({ error: 'Uploaded session files expired or are incomplete. Please re-submit.' });
     return;
   }
@@ -392,7 +306,7 @@ app.post('/api/evaluations/subjective/from-session', requireAuth, async (req: Au
     msFiles,
     refFiles,
     onAfter: async () => {
-      await fs.rm(sessionDir, { recursive: true, force: true });
+      await cleanupStagedSession(uid, sessionId);
     },
   });
 });
@@ -400,12 +314,14 @@ app.post('/api/evaluations/subjective/from-session', requireAuth, async (req: Au
 app.post(
   '/api/evaluations/subjective',
   requireAuth,
-  upload.fields([
-    { name: 'questionPaper', maxCount: 50 },
-    { name: 'answerSheet', maxCount: 50 },
-    { name: 'markingScheme', maxCount: 50 },
-    { name: 'referenceMaterial', maxCount: 50 },
-  ]),
+  runMulter(
+    upload.fields([
+      { name: 'questionPaper', maxCount: 50 },
+      { name: 'answerSheet', maxCount: 50 },
+      { name: 'markingScheme', maxCount: 50 },
+      { name: 'referenceMaterial', maxCount: 50 },
+    ])
+  ),
   async (req: AuthenticatedRequest, res) => {
     const uid = req.user!.uid;
 
@@ -436,7 +352,12 @@ app.post(
     const className = String(req.body?.className || 'Class 10') as ClassLevel;
     const subject = String(req.body?.subject || '').trim();
     const maxMarks = Number(req.body?.maxMarks);
-    const durationMinutes = req.body?.durationMinutes ? Number(req.body.durationMinutes) : undefined;
+    const rawDuration =
+      req.body?.durationMinutes !== undefined && req.body?.durationMinutes !== ''
+        ? Number(req.body.durationMinutes)
+        : undefined;
+    const durationMinutes =
+      rawDuration !== undefined && Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : undefined;
     const referenceNotes = req.body?.referenceNotes ? String(req.body.referenceNotes).slice(0, 4000) : undefined;
 
     if (!examName || !subject || !Number.isFinite(maxMarks) || maxMarks <= 0 || maxMarks > 1000) {
@@ -466,7 +387,7 @@ app.post(
 app.post(
   '/api/evaluations/omr',
   requireAuth,
-  upload.single('omrSheet'),
+  runMulter(upload.single('omrSheet')),
   async (req: AuthenticatedRequest, res) => {
     const uid = req.user!.uid;
 
@@ -488,26 +409,15 @@ app.post(
         return;
       }
 
-      const sheetMeta = await validateUploadedDocument(
-        {
-          buffer: file.buffer,
-          originalName: file.originalname,
-          mimeType: file.mimetype,
-          size: file.size,
-        },
-        USAGE_LIMITS.maxOmrPages,
-        'OMR Sheet'
-      );
-
       const examName = String(req.body?.examName || 'OMR Assessment').trim().slice(0, 160);
       const board = String(req.body?.board || 'CBSE') as EducationBoard;
       const className = String(req.body?.className || 'Class 12') as ClassLevel;
       const subject = String(req.body?.subject || 'General').trim().slice(0, 80);
-      const mode = String(req.body?.mode || 'custom'); // 'custom' (pixel-detected) or 'existing' (vision + grid)
+      const mode = String(req.body?.mode || 'custom');
       const omrTemplateId = req.body?.omrTemplateId ? String(req.body.omrTemplateId).slice(0, 128) : undefined;
       const marksPerCorrect = Math.max(0.25, Math.min(10, Number(req.body?.marksPerCorrect) || 1));
       const negativeMarking = Math.max(0, Math.min(5, Number(req.body?.negativeMarking) || 0));
-      const optionsPerQuestion = Number(req.body?.optionsPerQuestion) === 5 ? 5 : 4;
+      const optionsPerQuestion: 4 | 5 = Number(req.body?.optionsPerQuestion) === 5 ? 5 : 4;
 
       let answerKey: string[] = [];
       try {
@@ -522,71 +432,28 @@ app.post(
         return;
       }
 
-      let detections: OmrBubbleDetectionInput[] = [];
-      let sourcesUsed: string[] = [];
-
-      if (mode === 'custom' && req.body?.detections) {
-        try {
-          detections = JSON.parse(String(req.body.detections));
-          sourcesUsed = ['Nexus OMR Fiducial Bubble Detection (Computer Vision)', 'Template Answer Key'];
-        } catch {
-          detections = [];
-        }
-      }
-
-      // For existing OMR sheets (or PDF OMR sheets without client canvas detections), inspect with Gemini Vision + never guess ambiguous marks
-      if (detections.length === 0) {
-        detections = await detectExistingOmrWithVision(
-          { buffer: file.buffer, mimeType: file.mimetype },
-          answerKey.length,
-          optionsPerQuestion
-        );
-        sourcesUsed = ['OMR Optical Bubble Vision Inspection', 'Configured Answer Key'];
-      }
-
-      const scored = scoreOmrDeterministically(detections, {
-        answerKey,
-        marksPerCorrect,
-        negativeMarking,
-      });
-
-      const areasForImprovement: string[] = [];
-      if (scored.flaggedCount > 0) {
-        areasForImprovement.push(`${scored.flaggedCount} response(s) flagged as ambiguous or multi-marked—review scanned preview manually.`);
-      }
-      if (scored.incorrectCount > 0) {
-        areasForImprovement.push(`${scored.incorrectCount} incorrect response(s) detected against the answer key.`);
-      }
-      if (scored.skippedCount > 0) {
-        areasForImprovement.push(`${scored.skippedCount} question(s) left unmarked.`);
-      }
-
-      const updatedUsage = incrementUserUsage(uid, 'omr');
-
-      const evaluationPayload = {
-        type: 'omr' as const,
+      const result = await runOmrEvaluationCore({
+        uid,
+        file: {
+          buffer: file.buffer,
+          originalName: file.originalname,
+          mimeType: file.mimetype,
+          size: file.size,
+        },
         examName,
         board,
         className,
         subject,
-        maxMarks: scored.maxMarks,
-        obtainedMarks: scored.obtainedMarks,
-        percentage: scored.percentage,
-        status: scored.status,
-        sourcesUsed,
-        summaryFeedback: `OMR scan evaluated ${answerKey.length} items: ${scored.correctCount} correct, ${scored.incorrectCount} incorrect, ${scored.skippedCount} unmarked, and ${scored.flaggedCount} flagged for manual review.`,
-        areasForImprovement,
-        answerSheetMeta: sheetMeta,
-        ...(omrTemplateId ? { omrTemplateId } : {}),
-        questions: scored.questions,
-        flaggedCount: scored.flaggedCount,
-        correctCount: scored.correctCount,
-        partialCount: 0,
-        incorrectCount: scored.incorrectCount,
-        skippedCount: scored.skippedCount,
-      };
+        mode,
+        omrTemplateId,
+        marksPerCorrect,
+        negativeMarking,
+        optionsPerQuestion,
+        answerKey,
+        rawDetectionsJson: req.body?.detections ? String(req.body.detections) : undefined,
+      });
 
-      res.json({ evaluation: evaluationPayload, usage: updatedUsage });
+      res.json(result);
     } catch (err: any) {
       console.error('OMR evaluation error:', err);
       res.status(400).json({ error: err instanceof Error ? err.message : 'OMR evaluation failed.' });
@@ -600,18 +467,23 @@ app.all('/api/*', (_req, res) => {
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   if (err instanceof multer.MulterError) {
-    res.status(400).json({ error: `Upload error: ${err.message}` });
+    res.status(400).json({ error: `Upload error (${err.code}): ${err.message}` });
+    return;
+  }
+  if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+    res.status(400).json({ error: 'Invalid request payload format.' });
+    return;
+  }
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    res.status(413).json({ error: 'Request payload too large.' });
     return;
   }
   console.error('Unhandled server error:', err);
   res.status(500).json({ error: 'Internal server error.' });
 });
 
-export { app };
-
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -631,7 +503,4 @@ async function startServer() {
   httpServer.requestTimeout = 0;
 }
 
-// On Netlify the API is started by netlify/server/index.ts (static assets are served by the CDN).
-if (!process.env.NEXUS_EMBEDDED_SERVER) {
-  startServer();
-}
+startServer();
