@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import { USAGE_LIMITS } from './server/config.ts';
 import { requireAuth, type AuthenticatedRequest } from './server/auth.ts';
 import {
@@ -482,8 +481,12 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   res.status(500).json({ error: 'Internal server error.' });
 });
 
+export { app };
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
+    // Loaded lazily so production/Netlify Server bundles never pull in Vite's native bindings.
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -503,4 +506,7 @@ async function startServer() {
   httpServer.requestTimeout = 0;
 }
 
-startServer();
+// netlify/server/index.ts sets this and calls app.listen() itself.
+if (!process.env.NEXUS_EMBEDDED_SERVER) {
+  startServer();
+}
